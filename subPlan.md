@@ -1,295 +1,317 @@
-# subPlan — Phase 3: Card Feature
+# subPlan — Phase 4: Study Feature
 
 ## 목표
-덱 내 카드 CRUD 구현.
-SM-2 초기 상태값을 카드 생성 시 주입.
-덱의 cardCount를 Firestore batch로 원자적 동기화.
-DeckDetailPlaceholderPage → CardListPage 교체.
+플래시카드 뒤집기 + SM-2 품질 점수 입력 → 카드 상태 업데이트.
+StudyPlaceholderPage → StudyPage 교체.
 
 ---
 
 ## 파일 구조
 
 ```
-lib/features/card/
+lib/features/study/
 ├── domain/
-│   ├── entities/card_entity.dart
-│   ├── repositories/card_repository.dart
-│   └── usecases/
-│       ├── get_cards_use_case.dart
-│       ├── get_due_cards_use_case.dart        ← Phase 4에서 사용
-│       ├── create_card_use_case.dart
-│       ├── update_card_use_case.dart
-│       └── delete_card_use_case.dart
+│   ├── repositories/study_repository.dart       ← interface
+│   └── usecases/submit_answer_use_case.dart
 ├── data/
-│   ├── models/card_model.dart
-│   ├── datasources/firestore_card_data_source.dart
-│   └── repositories/card_repository_impl.dart
+│   └── repositories/study_repository_impl.dart  ← SM-2 계산 + Firestore 업데이트
 └── presentation/
     ├── providers/
-    │   ├── card_providers.dart       ← 의존성 체인 + cardsProvider(family)
-    │   └── card_action_provider.dart ← AsyncNotifier
+    │   ├── study_session_state.dart   ← UI 상태 값 객체 (도메인 아님)
+    │   ├── study_providers.dart       ← DI 체인 + studySessionProvider
+    │   └── study_notifier.dart        ← FamilyAsyncNotifier<StudySessionState, String>
     ├── pages/
-    │   └── card_list_page.dart
+    │   └── study_page.dart
     └── widgets/
-        ├── card_item_widget.dart
-        └── card_form_widget.dart
+        ├── flip_card_widget.dart
+        ├── difficulty_buttons_widget.dart
+        └── study_complete_widget.dart
 ```
 
 ---
 
 ## 1. Domain Layer
 
-### card_entity.dart
+### study_repository.dart (abstract interface)
 ```
-class CardEntity {
-  final String id
-  final String deckId
-  final String uid
-  final String front          ← 앞면 텍스트
-  final String back           ← 뒷면 텍스트
-  // SM-2 상태 (평탄화)
-  final int interval          ← 초기값 1
-  final int repetitions       ← 초기값 0
-  final double easeFactor     ← 초기값 2.5
-  final DateTime nextReviewDate
-  final DateTime createdAt
-  final DateTime updatedAt
-}
-```
-> Firebase import 없음. SM-2 필드는 Sm2State에서 평탄화해서 직접 보유.
-> 도메인 개념상 카드가 SM-2 상태값을 소유하는 것이 자연스럽다.
-
----
-
-### card_repository.dart (abstract interface)
-```
-abstract interface class CardRepository {
-  Stream<Either<Failure, List<CardEntity>>> getCards(String uid, String deckId)
-  Future<Either<Failure, List<CardEntity>>> getDueCards(String uid, String deckId)
-  Future<Either<Failure, CardEntity>> createCard({
+abstract interface class StudyRepository {
+  Future<Either<Failure, Unit>> submitAnswer({
     required String uid,
     required String deckId,
-    required String front,
-    required String back,
-  })
-  Future<Either<Failure, Unit>> updateCard({
-    required String uid,
-    required String deckId,
-    required String cardId,
-    required String front,
-    required String back,
-  })
-  Future<Either<Failure, Unit>> deleteCard({
-    required String uid,
-    required String deckId,
-    required String cardId,
+    required CardEntity card,     ← 현재 카드 (SM-2 현재 상태 포함)
+    required int quality,         ← 0~5
   })
 }
 ```
 
 ---
 
-### UseCases
-
-| 파일 | 입력 | 출력 |
-|------|------|------|
-| get_cards_use_case.dart | uid, deckId | Stream<Either<Failure, List<CardEntity>>> |
-| get_due_cards_use_case.dart | uid, deckId | Future<Either<Failure, List<CardEntity>>> |
-| create_card_use_case.dart | uid, deckId, front, back | Future<Either<Failure, CardEntity>> |
-| update_card_use_case.dart | uid, deckId, cardId, front, back | Future<Either<Failure, Unit>> |
-| delete_card_use_case.dart | uid, deckId, cardId | Future<Either<Failure, Unit>> |
+### submit_answer_use_case.dart
+```
+class SubmitAnswerUseCase {
+  Future<Either<Failure, Unit>> execute({
+    required String uid,
+    required String deckId,
+    required CardEntity card,
+    required int quality,
+  }) → _repository.submitAnswer(...)
+}
+```
 
 ---
 
 ## 2. Data Layer
 
-### card_model.dart
+### study_repository_impl.dart
 ```
-class CardModel extends CardEntity {
-  factory CardModel.fromFirestore(DocumentSnapshot doc)
-    → id: doc.id
-      deckId: data['deckId']
-      uid: data['uid']
-      front: data['front']
-      back: data['back']
-      interval: data['interval'] ?? 1
-      repetitions: data['repetitions'] ?? 0
-      easeFactor: (data['easeFactor'] as num?)?.toDouble() ?? 2.5
-      nextReviewDate: (data['nextReviewDate'] as Timestamp).toDate()
-      createdAt / updatedAt: Timestamp → DateTime
-
-  Map<String, dynamic> toCreateJson()   ← SM-2 초기값 포함
-  Map<String, dynamic> toUpdateJson()   ← front, back, updatedAt만
-  Map<String, dynamic> toSm2Json()      ← SM-2 상태 업데이트 (Phase 4 사용)
+class StudyRepositoryImpl implements StudyRepository {
+  submitAnswer(...):
+    1. Sm2State currentState = Sm2State(
+         interval: card.interval,
+         repetitions: card.repetitions,
+         easeFactor: card.easeFactor,
+         nextReviewDate: card.nextReviewDate,
+       )
+    2. Sm2State newState = AlgorithmRegistry.defaultAlgorithm
+                                .calculate(currentState, quality)
+    3. CardModel updated = CardModel(
+         id: card.id, deckId: card.deckId, uid: card.uid,
+         front: card.front, back: card.back,
+         interval: newState.interval,
+         repetitions: newState.repetitions,
+         easeFactor: newState.easeFactor,
+         nextReviewDate: newState.nextReviewDate,
+         createdAt: card.createdAt,
+         updatedAt: DateTime.now(),
+       )
+    4. FirestoreCardDataSource.updateCardSm2(uid, deckId, card.id, updated.toSm2Json())
+    5. return right(unit)
+  에러: FirebaseException → FirestoreFailure
 }
 ```
-
----
-
-### firestore_card_data_source.dart
-```
-CollectionReference _cardsRef(uid, deckId)
-  → users/{uid}/decks/{deckId}/cards
-
-DocumentReference _deckRef(uid, deckId)
-  → users/{uid}/decks/{deckId}
-
-Stream<QuerySnapshot> getCards(uid, deckId)
-  → _cardsRef(...).orderBy('createdAt').snapshots()
-
-Future<QuerySnapshot> getDueCards(uid, deckId)
-  → _cardsRef(...).get()
-  (in-memory 필터링 후 Impl에서 처리)
-
-Future<DocumentReference> createCard(uid, deckId, data)
-  → WriteBatch:
-      batch.set(newCardRef, data)
-      batch.update(deckRef, {'cardCount': FieldValue.increment(1)})
-      batch.commit()
-
-Future<void> updateCard(uid, deckId, cardId, data)
-  → _cardsRef(...).doc(cardId).update(data)
-
-Future<void> deleteCard(uid, deckId, cardId)
-  → WriteBatch:
-      batch.delete(cardRef)
-      batch.update(deckRef, {'cardCount': FieldValue.increment(-1)})
-      batch.commit()
-```
-> WriteBatch 사용 이유: card 수정 시 deck의 cardCount를 원자적으로 갱신.
-
----
-
-### card_repository_impl.dart
-```
-- getCards: QuerySnapshot stream → List<CardModel> 변환 (StreamTransformer)
-- getDueCards: 전체 조회 후 nextReviewDate <= now 필터링 + 오름차순 정렬
-- createCard: SM-2 초기값(AlgorithmRegistry.defaultAlgorithm.initialState()) 주입
-- updateCard: front/back만 업데이트
-- deleteCard: batch로 카드 삭제 + cardCount 감소
-```
+> data 레이어에서 AlgorithmRegistry(core/utils) 사용 — domain은 import 없음.
 
 ---
 
 ## 3. Presentation Layer
 
-### card_providers.dart
-```
-firestoreCardDataSourceProvider
-cardRepositoryProvider
-getCardsUseCaseProvider
-getDueCardsUseCaseProvider
-createCardUseCaseProvider
-updateCardUseCaseProvider
-deleteCardUseCaseProvider
-
-cardsProvider = StreamProvider.family<List<CardEntity>, String>
-  (ref, deckId) {
-    uid → authStateProvider
-    uid == null → Stream.empty()
-    stream → getCardsUseCase.execute(uid, deckId)
-    Either 언래핑: Left → throw / Right → emit
-  }
-```
-
----
-
-### card_action_provider.dart
+### study_session_state.dart (값 객체)
 ```dart
-class CardActionNotifier extends AsyncNotifier<void> {
-  Future<void> createCard(String deckId, String front, String back)
-  Future<void> updateCard(String deckId, String cardId, String front, String back)
-  Future<void> deleteCard(String deckId, String cardId)
-  // uid는 authStateProvider에서 읽기
-  // 패턴: state = AsyncLoading → useCase → fold
+class StudySessionState {
+  final List<CardEntity> cards     ← 이번 세션의 due cards
+  final int currentIndex           ← 0부터 시작
+  final bool isFlipped             ← 카드 뒤집힘 여부
+  final bool isSubmitting          ← 점수 제출 중
+
+  bool get isComplete → currentIndex >= cards.length
+  bool get isEmpty → cards.isEmpty
+  CardEntity? get currentCard → cards[currentIndex] (범위 초과 시 null)
+  int get total → cards.length
+  int get progress → currentIndex   ← 완료된 카드 수
+
+  StudySessionState copyWith(...)
 }
 ```
 
 ---
 
-### card_list_page.dart
-**파라미터:** `deckId` (GoRouter pathParameters에서 추출)
+### study_notifier.dart
+```dart
+class StudyNotifier
+    extends FamilyAsyncNotifier<StudySessionState, String> {
+  // arg = deckId
 
-**구성 요소:**
-- AppBar:
-  - 타이틀: decksProvider에서 deckId 매칭해서 deck.title 표시 (없으면 '...')
-  - 우측: `학습 시작` IconButton → `/decks/:deckId/study` (Phase 4 연결)
-- Body: `cardsProvider(deckId)` watch
-  - loading → CircularProgressIndicator
-  - error → 에러 위젯
-  - data(empty) → 빈 상태 ("카드를 추가해보세요!")
-  - data(list) → ListView of CardItemWidget
-- FAB: 카드 추가 → `showCardForm(context, deckId: deckId)`
-- `cardActionProvider` 에러 리스너 → SnackBar
+  @override
+  Future<StudySessionState> build(String deckId) async {
+    final uid = ref.read(authStateProvider).valueOrNull?.uid
+    if uid == null → return StudySessionState.empty()
+    result = await getDueCardsUseCase.execute(uid, deckId)
+    fold:
+      Left → throw Exception(failure.message)
+      Right → StudySessionState(cards: cards, currentIndex: 0, isFlipped: false)
+  }
+
+  void flip() {
+    final s = state.valueOrNull; if null → return
+    if (s.isFlipped) return          ← 이미 뒤집혔으면 무시
+    state = AsyncData(s.copyWith(isFlipped: true))
+  }
+
+  Future<void> submitAnswer(int quality) async {
+    final s = state.valueOrNull; if null → return
+    final card = s.currentCard; if null → return
+    state = AsyncData(s.copyWith(isSubmitting: true))
+
+    final uid = ref.read(authStateProvider).valueOrNull?.uid
+    final result = await submitAnswerUseCase.execute(
+      uid: uid!, deckId: arg, card: card, quality: quality,
+    )
+    result.fold(
+      Left  → state = AsyncError(...)
+      Right → state = AsyncData(s.copyWith(
+                 currentIndex: s.currentIndex + 1,
+                 isFlipped: false,
+                 isSubmitting: false,
+               ))
+    )
+  }
+}
+
+final studySessionProvider =
+  AsyncNotifierProvider.family<StudyNotifier, StudySessionState, String>(
+    StudyNotifier.new,
+  )
+```
 
 ---
 
-### card_item_widget.dart
+### study_providers.dart
 ```
-CardItemWidget({required CardEntity card, required String deckId})
-
-구성:
-  Card → ListTile
-    leading: Container (카드 순번 또는 Icon)
-    title: 앞면 텍스트 (굵게, maxLines: 2)
-    subtitle: 뒷면 텍스트 (회색, maxLines: 1)
-    trailing: PopupMenuButton
-      - 수정 → showCardForm(context, deckId: deckId, card: card)
-      - 삭제 → AlertDialog 확인 후 deleteCard
+firestoreCardDataSource → 이미 card_providers에 있으므로 재사용
+studyRepositoryProvider → StudyRepositoryImpl(ref.watch(firestoreCardDataSourceProvider))
+submitAnswerUseCaseProvider → SubmitAnswerUseCase(ref.watch(studyRepositoryProvider))
 ```
 
 ---
 
-### card_form_widget.dart
+### study_page.dart
+**파라미터:** `deckId` (GoRouter에서 전달)
+
+**상태 분기:**
 ```
-CardFormWidget({required String deckId, CardEntity? card})
-  card == null → 생성 모드 ('새 카드 추가')
-  card != null → 수정 모드 ('카드 수정')
+studySessionProvider(deckId).when(
+  loading → 로딩 스피너
+  error   → 에러 + 뒤로 가기
+  data(session):
+    session.isEmpty    → NoDueCardsWidget ("오늘 복습할 카드가 없습니다")
+    session.isComplete → StudyCompleteWidget (완료 요약)
+    else               → 카드 학습 UI
+)
+```
 
-구성:
-  - TextField: 앞면 (required, maxLines: 3)
-  - TextField: 뒷면 (required, maxLines: 3)
-  - 저장 버튼
+**카드 학습 UI 레이아웃:**
+```
+AppBar: '학습 중 (currentIndex/total)'
+Body:
+  Column:
+    LinearProgressIndicator (progress/total)
+    SizedBox.expand → FlipCardWidget (GestureDetector onTap → flip())
+    if !isFlipped → Text('탭하여 뒤집기', style: hint)
+    if isFlipped  → DifficultyButtonsWidget
+```
 
-showCardForm(context, {required String deckId, CardEntity? card}) 헬퍼 함수
+---
+
+### flip_card_widget.dart
+```dart
+FlipCardWidget({
+  required String front,
+  required String back,
+  required bool isFlipped,
+  required VoidCallback onTap,
+})
+
+// TweenAnimationBuilder 사용 → StatefulWidget 불필요
+TweenAnimationBuilder<double>(
+  tween: Tween(begin: 0, end: isFlipped ? 1.0 : 0.0),
+  duration: Duration(milliseconds: 400),
+  curve: Curves.easeInOut,
+  builder: (context, value, _) {
+    final isFrontVisible = value < 0.5
+    return Transform(
+      alignment: Alignment.center,
+      transform: Matrix4.identity()
+        ..setEntry(3, 2, 0.001)   ← perspective
+        ..rotateY(value * pi),
+      child: isFrontVisible
+        ? _CardFace(text: front, isFront: true)
+        : Transform(
+            alignment: Alignment.center,
+            transform: Matrix4.rotationY(pi),   ← back-face correction
+            child: _CardFace(text: back, isFront: false),
+          ),
+    )
+  },
+)
+
+GestureDetector(onTap: isFlipped ? null : onTap, child: ...)
+```
+
+---
+
+### difficulty_buttons_widget.dart
+```
+DifficultyButtonsWidget({
+  required bool isSubmitting,
+  required void Function(int quality) onRate,
+})
+
+버튼 4개 (Row):
+  Again  → quality 0 → Colors.red
+  Hard   → quality 2 → Colors.orange
+  Good   → quality 4 → Colors.blue
+  Easy   → quality 5 → Colors.green
+
+isSubmitting == true → 버튼 전체 disabled
+```
+
+---
+
+### study_complete_widget.dart
+```
+StudyCompleteWidget({
+  required int totalReviewed,
+  required VoidCallback onBackToDeck,
+})
+
+UI:
+  Icon: check_circle (green, large)
+  Text: '오늘 복습 완료!'
+  Text: '${totalReviewed}장을 복습했습니다'
+  FilledButton: '덱으로 돌아가기' → context.pop()
 ```
 
 ---
 
 ### app_router.dart 변경
-`DeckDetailPlaceholderPage` → `CardListPage` 교체.
-`deckId`를 `state.pathParameters['deckId']!`로 전달.
+`StudyPlaceholderPage` → `StudyPage(deckId: ...)` 교체.
+
+---
+
+## SM-2 품질 점수 매핑 (확정)
+| 버튼 | 레이블 | quality | 색상 |
+|------|--------|---------|------|
+| Again | 모름 | 0 | red |
+| Hard | 어려움 | 2 | orange |
+| Good | 보통 | 4 | blue |
+| Easy | 쉬움 | 5 | green |
 
 ---
 
 ## 구현 체크리스트
 
 ### Domain
-- [ ] card_entity.dart
-- [ ] card_repository.dart
-- [ ] get_cards_use_case.dart
-- [ ] get_due_cards_use_case.dart
-- [ ] create_card_use_case.dart
-- [ ] update_card_use_case.dart
-- [ ] delete_card_use_case.dart
+- [ ] study_repository.dart
+- [ ] submit_answer_use_case.dart
 
 ### Data
-- [ ] card_model.dart
-- [ ] firestore_card_data_source.dart (WriteBatch)
-- [ ] card_repository_impl.dart
+- [ ] study_repository_impl.dart (AlgorithmRegistry 사용)
 
 ### Presentation
-- [ ] card_providers.dart (StreamProvider.family)
-- [ ] card_action_provider.dart
-- [ ] card_item_widget.dart
-- [ ] card_form_widget.dart
-- [ ] card_list_page.dart
-- [ ] app_router.dart (CardListPage 교체)
+- [ ] study_session_state.dart
+- [ ] study_providers.dart
+- [ ] study_notifier.dart
+- [ ] flip_card_widget.dart (TweenAnimationBuilder)
+- [ ] difficulty_buttons_widget.dart
+- [ ] study_complete_widget.dart
+- [ ] study_page.dart
+- [ ] app_router.dart (StudyPage 교체)
 
 ### 검증
 - [ ] flutter analyze 에러 0개
-- [ ] 카드 생성 → Firestore cards 저장 + deck cardCount +1 확인
-- [ ] 카드 삭제 → cardCount -1 확인
-- [ ] 카드 수정 → front/back 업데이트, SM-2 상태 유지 확인
-- [ ] cardsProvider 실시간 반영 확인
+- [ ] due cards 없을 때 "오늘 복습할 카드가 없습니다" 화면 확인
+- [ ] 카드 탭 → 뒷면 flip 애니메이션 확인
+- [ ] Again 선택 → interval=1, nextReviewDate=내일 확인
+- [ ] Easy 선택 → interval 증가, easeFactor 증가 확인
+- [ ] 전체 카드 완료 → StudyCompleteWidget 표시 확인
+- [ ] Firestore에 SM-2 상태 업데이트 확인
