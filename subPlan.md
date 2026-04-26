@@ -1,77 +1,89 @@
-# subPlan — Phase 2: Deck Feature
+# subPlan — Phase 3: Card Feature
 
 ## 목표
-로그인한 사용자의 덱 CRUD 구현.
-Firestore 실시간 스트림으로 덱 목록 표시.
-HomePlaceholderPage → DeckListPage 교체.
+덱 내 카드 CRUD 구현.
+SM-2 초기 상태값을 카드 생성 시 주입.
+덱의 cardCount를 Firestore batch로 원자적 동기화.
+DeckDetailPlaceholderPage → CardListPage 교체.
 
 ---
 
 ## 파일 구조
 
 ```
-lib/features/deck/
+lib/features/card/
 ├── domain/
-│   ├── entities/deck_entity.dart
-│   ├── repositories/deck_repository.dart       ← interface
+│   ├── entities/card_entity.dart
+│   ├── repositories/card_repository.dart
 │   └── usecases/
-│       ├── get_decks_use_case.dart
-│       ├── create_deck_use_case.dart
-│       ├── update_deck_use_case.dart
-│       └── delete_deck_use_case.dart
+│       ├── get_cards_use_case.dart
+│       ├── get_due_cards_use_case.dart        ← Phase 4에서 사용
+│       ├── create_card_use_case.dart
+│       ├── update_card_use_case.dart
+│       └── delete_card_use_case.dart
 ├── data/
-│   ├── models/deck_model.dart
-│   ├── datasources/firestore_deck_data_source.dart
-│   └── repositories/deck_repository_impl.dart
+│   ├── models/card_model.dart
+│   ├── datasources/firestore_card_data_source.dart
+│   └── repositories/card_repository_impl.dart
 └── presentation/
     ├── providers/
-    │   ├── deck_providers.dart       ← 의존성 체인 + StreamProvider
-    │   └── deck_action_provider.dart ← AsyncNotifier (CRUD 액션)
+    │   ├── card_providers.dart       ← 의존성 체인 + cardsProvider(family)
+    │   └── card_action_provider.dart ← AsyncNotifier
     ├── pages/
-    │   └── deck_list_page.dart
+    │   └── card_list_page.dart
     └── widgets/
-        ├── deck_card_widget.dart
-        └── deck_form_widget.dart     ← 생성/수정 공용 바텀시트
+        ├── card_item_widget.dart
+        └── card_form_widget.dart
 ```
 
 ---
 
 ## 1. Domain Layer
 
-### deck_entity.dart
+### card_entity.dart
 ```
-class DeckEntity {
+class CardEntity {
   final String id
+  final String deckId
   final String uid
-  final String title
-  final String description     // 빈 문자열 허용
-  final int cardCount          // 기본값 0, Phase 3에서 업데이트
+  final String front          ← 앞면 텍스트
+  final String back           ← 뒷면 텍스트
+  // SM-2 상태 (평탄화)
+  final int interval          ← 초기값 1
+  final int repetitions       ← 초기값 0
+  final double easeFactor     ← 초기값 2.5
+  final DateTime nextReviewDate
   final DateTime createdAt
   final DateTime updatedAt
 }
 ```
-> Firebase/Flutter import 없음. 순수 Dart.
+> Firebase import 없음. SM-2 필드는 Sm2State에서 평탄화해서 직접 보유.
+> 도메인 개념상 카드가 SM-2 상태값을 소유하는 것이 자연스럽다.
 
 ---
 
-### deck_repository.dart (abstract interface)
+### card_repository.dart (abstract interface)
 ```
-abstract interface class DeckRepository {
-  Stream<Either<Failure, List<DeckEntity>>> getDecks(String uid)
-  Future<Either<Failure, DeckEntity>> createDeck({
-    required String uid,
-    required String title,
-    required String description,
-  })
-  Future<Either<Failure, Unit>> updateDeck({
+abstract interface class CardRepository {
+  Stream<Either<Failure, List<CardEntity>>> getCards(String uid, String deckId)
+  Future<Either<Failure, List<CardEntity>>> getDueCards(String uid, String deckId)
+  Future<Either<Failure, CardEntity>> createCard({
     required String uid,
     required String deckId,
-    required String title,
-    required String description,
+    required String front,
+    required String back,
   })
-  Future<Either<Failure, Unit>> deleteDeck({
+  Future<Either<Failure, Unit>> updateCard({
     required String uid,
     required String deckId,
+    required String cardId,
+    required String front,
+    required String back,
+  })
+  Future<Either<Failure, Unit>> deleteCard({
+    required String uid,
+    required String deckId,
+    required String cardId,
   })
 }
 ```
@@ -82,203 +94,202 @@ abstract interface class DeckRepository {
 
 | 파일 | 입력 | 출력 |
 |------|------|------|
-| get_decks_use_case.dart | uid | Stream<Either<Failure, List<DeckEntity>>> |
-| create_deck_use_case.dart | uid, title, description | Future<Either<Failure, DeckEntity>> |
-| update_deck_use_case.dart | uid, deckId, title, description | Future<Either<Failure, Unit>> |
-| delete_deck_use_case.dart | uid, deckId | Future<Either<Failure, Unit>> |
+| get_cards_use_case.dart | uid, deckId | Stream<Either<Failure, List<CardEntity>>> |
+| get_due_cards_use_case.dart | uid, deckId | Future<Either<Failure, List<CardEntity>>> |
+| create_card_use_case.dart | uid, deckId, front, back | Future<Either<Failure, CardEntity>> |
+| update_card_use_case.dart | uid, deckId, cardId, front, back | Future<Either<Failure, Unit>> |
+| delete_card_use_case.dart | uid, deckId, cardId | Future<Either<Failure, Unit>> |
 
 ---
 
 ## 2. Data Layer
 
-### deck_model.dart
+### card_model.dart
 ```
-class DeckModel extends DeckEntity {
-  factory DeckModel.fromFirestore(DocumentSnapshot doc)
+class CardModel extends CardEntity {
+  factory CardModel.fromFirestore(DocumentSnapshot doc)
     → id: doc.id
-      uid: doc['uid']
-      title: doc['title']
-      description: doc['description'] ?? ''
-      cardCount: doc['cardCount'] ?? 0
-      createdAt: (doc['createdAt'] as Timestamp).toDate()
-      updatedAt: (doc['updatedAt'] as Timestamp).toDate()
+      deckId: data['deckId']
+      uid: data['uid']
+      front: data['front']
+      back: data['back']
+      interval: data['interval'] ?? 1
+      repetitions: data['repetitions'] ?? 0
+      easeFactor: (data['easeFactor'] as num?)?.toDouble() ?? 2.5
+      nextReviewDate: (data['nextReviewDate'] as Timestamp).toDate()
+      createdAt / updatedAt: Timestamp → DateTime
 
-  Map<String, dynamic> toJson() → {
-    'uid': uid,
-    'title': title,
-    'description': description,
-    'cardCount': cardCount,
-    'createdAt': FieldValue.serverTimestamp(),  ← 생성 시
-    'updatedAt': FieldValue.serverTimestamp(),  ← 항상
-  }
+  Map<String, dynamic> toCreateJson()   ← SM-2 초기값 포함
+  Map<String, dynamic> toUpdateJson()   ← front, back, updatedAt만
+  Map<String, dynamic> toSm2Json()      ← SM-2 상태 업데이트 (Phase 4 사용)
 }
 ```
 
 ---
 
-### firestore_deck_data_source.dart
+### firestore_card_data_source.dart
 ```
-class FirestoreDeckDataSource {
-  CollectionReference _decksRef(String uid)
-    → FirebaseFirestore.instance
-        .collection('users')
-        .doc(uid)
-        .collection('decks')
+CollectionReference _cardsRef(uid, deckId)
+  → users/{uid}/decks/{deckId}/cards
 
-  Stream<QuerySnapshot> getDecks(String uid)
-    → _decksRef(uid).orderBy('createdAt', descending: true).snapshots()
+DocumentReference _deckRef(uid, deckId)
+  → users/{uid}/decks/{deckId}
 
-  Future<DocumentReference> createDeck(String uid, Map<String, dynamic> data)
-    → _decksRef(uid).add(data)
+Stream<QuerySnapshot> getCards(uid, deckId)
+  → _cardsRef(...).orderBy('createdAt').snapshots()
 
-  Future<void> updateDeck(String uid, String deckId, Map<String, dynamic> data)
-    → _decksRef(uid).doc(deckId).update(data)
+Future<QuerySnapshot> getDueCards(uid, deckId)
+  → _cardsRef(...).get()
+  (in-memory 필터링 후 Impl에서 처리)
 
-  Future<void> deleteDeck(String uid, String deckId)
-    → _decksRef(uid).doc(deckId).delete()
-}
+Future<DocumentReference> createCard(uid, deckId, data)
+  → WriteBatch:
+      batch.set(newCardRef, data)
+      batch.update(deckRef, {'cardCount': FieldValue.increment(1)})
+      batch.commit()
+
+Future<void> updateCard(uid, deckId, cardId, data)
+  → _cardsRef(...).doc(cardId).update(data)
+
+Future<void> deleteCard(uid, deckId, cardId)
+  → WriteBatch:
+      batch.delete(cardRef)
+      batch.update(deckRef, {'cardCount': FieldValue.increment(-1)})
+      batch.commit()
 ```
+> WriteBatch 사용 이유: card 수정 시 deck의 cardCount를 원자적으로 갱신.
 
 ---
 
-### deck_repository_impl.dart
+### card_repository_impl.dart
 ```
-class DeckRepositoryImpl implements DeckRepository {
-  - getDecks: QuerySnapshot stream → List<DeckModel> 변환
-    에러 시 Left(FirestoreFailure)
-  - createDeck: DocumentReference → DeckModel 반환
-  - updateDeck: void → Right(unit)
-  - deleteDeck: void → Right(unit)
-  공통 예외 처리: FirebaseException → FirestoreFailure / 나머지 → UnknownFailure
-}
+- getCards: QuerySnapshot stream → List<CardModel> 변환 (StreamTransformer)
+- getDueCards: 전체 조회 후 nextReviewDate <= now 필터링 + 오름차순 정렬
+- createCard: SM-2 초기값(AlgorithmRegistry.defaultAlgorithm.initialState()) 주입
+- updateCard: front/back만 업데이트
+- deleteCard: batch로 카드 삭제 + cardCount 감소
 ```
 
 ---
 
 ## 3. Presentation Layer
 
-### deck_providers.dart — 의존성 체인
+### card_providers.dart
 ```
-firestoreProvider (Provider<FirebaseFirestore>)
-  ↓
-firestoreDeckDataSourceProvider
-  ↓
-deckRepositoryProvider
-  ↓
-getDecksUseCaseProvider
-createDeckUseCaseProvider
-updateDeckUseCaseProvider
-deleteDeckUseCaseProvider
-  ↓
-decksProvider (StreamProvider<List<DeckEntity>>)
-  - authStateProvider에서 uid 읽기
-  - uid == null → Stream.empty()
-  - uid 있음 → GetDecksUseCase.execute(uid)
-  - Either 언래핑: Left → throw, Right → List 방출
+firestoreCardDataSourceProvider
+cardRepositoryProvider
+getCardsUseCaseProvider
+getDueCardsUseCaseProvider
+createCardUseCaseProvider
+updateCardUseCaseProvider
+deleteCardUseCaseProvider
+
+cardsProvider = StreamProvider.family<List<CardEntity>, String>
+  (ref, deckId) {
+    uid → authStateProvider
+    uid == null → Stream.empty()
+    stream → getCardsUseCase.execute(uid, deckId)
+    Either 언래핑: Left → throw / Right → emit
+  }
 ```
 
 ---
 
-### deck_action_provider.dart
+### card_action_provider.dart
 ```dart
-class DeckActionNotifier extends AsyncNotifier<void> {
-  Future<void> createDeck(String title, String description)
-    → uid 읽기 (authStateProvider)
-    → state = AsyncLoading
-    → useCase 호출
-    → fold: Left → AsyncError / Right → AsyncData(null)
-
-  Future<void> updateDeck(String deckId, String title, String description)
-    // 동일 패턴
-
-  Future<void> deleteDeck(String deckId)
-    // 동일 패턴
+class CardActionNotifier extends AsyncNotifier<void> {
+  Future<void> createCard(String deckId, String front, String back)
+  Future<void> updateCard(String deckId, String cardId, String front, String back)
+  Future<void> deleteCard(String deckId, String cardId)
+  // uid는 authStateProvider에서 읽기
+  // 패턴: state = AsyncLoading → useCase → fold
 }
 ```
 
 ---
 
-### deck_list_page.dart
+### card_list_page.dart
+**파라미터:** `deckId` (GoRouter pathParameters에서 추출)
+
 **구성 요소:**
-- `AppBar`: 'Flashcard' 타이틀 + 우측 로그아웃 IconButton
-- `decksProvider` watch:
-  - loading → `CircularProgressIndicator`
-  - error → 에러 메시지
-  - data(empty) → 빈 상태 위젯 ("덱을 만들어보세요!")
-  - data(list) → `GridView` of `DeckCardWidget`
-- `FloatingActionButton` → `DeckFormWidget` 바텀시트 open (생성 모드)
-
-**그리드 레이아웃:**
-- `crossAxisCount: 2` (모바일), 웹에서는 `crossAxisCount: 3~4`
-- `ResponsiveGridDelegate` 또는 `SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 240)`
-
----
-
-### deck_card_widget.dart
-```
-DeckCardWidget({required DeckEntity deck})
-
-Card 구성:
-  - InkWell (tap → /decks/:deckId, Phase 3에서 연결)
-  - 덱 제목 (굵게)
-  - 카드 수: '{cardCount}장'
-  - PopupMenuButton → 수정 / 삭제
-    - 수정: DeckFormWidget 바텀시트 open (수정 모드)
-    - 삭제: AlertDialog 확인 후 deleteDeck
-```
+- AppBar:
+  - 타이틀: decksProvider에서 deckId 매칭해서 deck.title 표시 (없으면 '...')
+  - 우측: `학습 시작` IconButton → `/decks/:deckId/study` (Phase 4 연결)
+- Body: `cardsProvider(deckId)` watch
+  - loading → CircularProgressIndicator
+  - error → 에러 위젯
+  - data(empty) → 빈 상태 ("카드를 추가해보세요!")
+  - data(list) → ListView of CardItemWidget
+- FAB: 카드 추가 → `showCardForm(context, deckId: deckId)`
+- `cardActionProvider` 에러 리스너 → SnackBar
 
 ---
 
-### deck_form_widget.dart
+### card_item_widget.dart
 ```
-DeckFormWidget({DeckEntity? deck})
-  deck == null → 생성 모드 (타이틀: '새 덱 만들기')
-  deck != null → 수정 모드 (타이틀: '덱 수정')
+CardItemWidget({required CardEntity card, required String deckId})
 
 구성:
-  - TextField: 덱 이름 (필수, 최대 50자)
-  - TextField: 설명 (선택, 최대 200자, multiline)
-  - 저장 버튼 → createDeck / updateDeck 호출
-  - deckActionProvider 에러 시 SnackBar
+  Card → ListTile
+    leading: Container (카드 순번 또는 Icon)
+    title: 앞면 텍스트 (굵게, maxLines: 2)
+    subtitle: 뒷면 텍스트 (회색, maxLines: 1)
+    trailing: PopupMenuButton
+      - 수정 → showCardForm(context, deckId: deckId, card: card)
+      - 삭제 → AlertDialog 확인 후 deleteCard
+```
 
-showDeckForm(context, {DeckEntity? deck}) 헬퍼 함수:
-  showModalBottomSheet(...)로 호출
+---
+
+### card_form_widget.dart
+```
+CardFormWidget({required String deckId, CardEntity? card})
+  card == null → 생성 모드 ('새 카드 추가')
+  card != null → 수정 모드 ('카드 수정')
+
+구성:
+  - TextField: 앞면 (required, maxLines: 3)
+  - TextField: 뒷면 (required, maxLines: 3)
+  - 저장 버튼
+
+showCardForm(context, {required String deckId, CardEntity? card}) 헬퍼 함수
 ```
 
 ---
 
 ### app_router.dart 변경
-`HomePlaceholderPage` → `DeckListPage` 교체.
-`/decks/:deckId` 라우트에 `deckId` pathParameters 전달.
+`DeckDetailPlaceholderPage` → `CardListPage` 교체.
+`deckId`를 `state.pathParameters['deckId']!`로 전달.
 
 ---
 
 ## 구현 체크리스트
 
 ### Domain
-- [ ] deck_entity.dart
-- [ ] deck_repository.dart
-- [ ] get_decks_use_case.dart
-- [ ] create_deck_use_case.dart
-- [ ] update_deck_use_case.dart
-- [ ] delete_deck_use_case.dart
+- [ ] card_entity.dart
+- [ ] card_repository.dart
+- [ ] get_cards_use_case.dart
+- [ ] get_due_cards_use_case.dart
+- [ ] create_card_use_case.dart
+- [ ] update_card_use_case.dart
+- [ ] delete_card_use_case.dart
 
 ### Data
-- [ ] deck_model.dart
-- [ ] firestore_deck_data_source.dart
-- [ ] deck_repository_impl.dart
+- [ ] card_model.dart
+- [ ] firestore_card_data_source.dart (WriteBatch)
+- [ ] card_repository_impl.dart
 
 ### Presentation
-- [ ] deck_providers.dart (의존성 체인 + decksProvider)
-- [ ] deck_action_provider.dart
-- [ ] deck_card_widget.dart
-- [ ] deck_form_widget.dart
-- [ ] deck_list_page.dart
-- [ ] app_router.dart (DeckListPage 교체)
+- [ ] card_providers.dart (StreamProvider.family)
+- [ ] card_action_provider.dart
+- [ ] card_item_widget.dart
+- [ ] card_form_widget.dart
+- [ ] card_list_page.dart
+- [ ] app_router.dart (CardListPage 교체)
 
 ### 검증
 - [ ] flutter analyze 에러 0개
-- [ ] 덱 생성 → Firestore 저장 + 목록 즉시 반영 확인
-- [ ] 덱 수정 → 제목/설명 업데이트 확인
-- [ ] 덱 삭제 → AlertDialog 확인 후 제거 확인
-- [ ] 로그아웃 버튼 → /login 리다이렉트 확인
+- [ ] 카드 생성 → Firestore cards 저장 + deck cardCount +1 확인
+- [ ] 카드 삭제 → cardCount -1 확인
+- [ ] 카드 수정 → front/back 업데이트, SM-2 상태 유지 확인
+- [ ] cardsProvider 실시간 반영 확인
