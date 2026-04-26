@@ -1,298 +1,284 @@
-# subPlan — Phase 1: Auth Feature
+# subPlan — Phase 2: Deck Feature
 
 ## 목표
-이메일/패스워드 기반 회원가입·로그인·로그아웃 구현.
-인증 상태를 GoRouter AuthGuard에 연결하여 라우트 보호.
+로그인한 사용자의 덱 CRUD 구현.
+Firestore 실시간 스트림으로 덱 목록 표시.
+HomePlaceholderPage → DeckListPage 교체.
 
 ---
 
 ## 파일 구조
 
 ```
-lib/features/auth/
+lib/features/deck/
 ├── domain/
-│   ├── entities/user_entity.dart
-│   ├── repositories/auth_repository.dart       ← interface
+│   ├── entities/deck_entity.dart
+│   ├── repositories/deck_repository.dart       ← interface
 │   └── usecases/
-│       ├── login_with_email_use_case.dart
-│       ├── register_use_case.dart
-│       ├── logout_use_case.dart
-│       └── get_auth_state_use_case.dart
+│       ├── get_decks_use_case.dart
+│       ├── create_deck_use_case.dart
+│       ├── update_deck_use_case.dart
+│       └── delete_deck_use_case.dart
 ├── data/
-│   ├── models/user_model.dart
-│   ├── datasources/firebase_auth_data_source.dart
-│   └── repositories/auth_repository_impl.dart
+│   ├── models/deck_model.dart
+│   ├── datasources/firestore_deck_data_source.dart
+│   └── repositories/deck_repository_impl.dart
 └── presentation/
     ├── providers/
-    │   ├── auth_state_provider.dart             ← StreamProvider
-    │   └── auth_action_provider.dart            ← AsyncNotifier
+    │   ├── deck_providers.dart       ← 의존성 체인 + StreamProvider
+    │   └── deck_action_provider.dart ← AsyncNotifier (CRUD 액션)
     ├── pages/
-    │   ├── login_page.dart
-    │   └── register_page.dart
+    │   └── deck_list_page.dart
     └── widgets/
-        └── auth_text_field.dart                 ← 공용 텍스트 필드
-
-lib/shared/router/
-├── app_router.dart          ← appRouterProvider로 교체
-└── router_notifier.dart     ← ChangeNotifier, AuthGuard 로직
+        ├── deck_card_widget.dart
+        └── deck_form_widget.dart     ← 생성/수정 공용 바텀시트
 ```
 
 ---
 
 ## 1. Domain Layer
 
-### user_entity.dart
+### deck_entity.dart
 ```
-class UserEntity {
+class DeckEntity {
+  final String id
   final String uid
-  final String email
-  final String? displayName
+  final String title
+  final String description     // 빈 문자열 허용
+  final int cardCount          // 기본값 0, Phase 3에서 업데이트
+  final DateTime createdAt
+  final DateTime updatedAt
 }
 ```
-> 순수 Dart. Firebase import 없음.
+> Firebase/Flutter import 없음. 순수 Dart.
 
 ---
 
-### auth_repository.dart (abstract interface)
+### deck_repository.dart (abstract interface)
 ```
-abstract interface class AuthRepository {
-  Future<Either<Failure, UserEntity>> signInWithEmail(String email, String password)
-  Future<Either<Failure, UserEntity>> register(String email, String password)
-  Future<Either<Failure, Unit>> signOut()
-  Stream<UserEntity?> authStateChanges()
+abstract interface class DeckRepository {
+  Stream<Either<Failure, List<DeckEntity>>> getDecks(String uid)
+  Future<Either<Failure, DeckEntity>> createDeck({
+    required String uid,
+    required String title,
+    required String description,
+  })
+  Future<Either<Failure, Unit>> updateDeck({
+    required String uid,
+    required String deckId,
+    required String title,
+    required String description,
+  })
+  Future<Either<Failure, Unit>> deleteDeck({
+    required String uid,
+    required String deckId,
+  })
 }
 ```
 
 ---
 
-### UseCases (파일 하나 = public method 하나)
+### UseCases
 
 | 파일 | 입력 | 출력 |
 |------|------|------|
-| login_with_email_use_case.dart | email, password | Future<Either<Failure, UserEntity>> |
-| register_use_case.dart | email, password | Future<Either<Failure, UserEntity>> |
-| logout_use_case.dart | 없음 | Future<Either<Failure, Unit>> |
-| get_auth_state_use_case.dart | 없음 | Stream<UserEntity?> |
-
-각 UseCase 생성자에서 `AuthRepository`를 주입받음.
+| get_decks_use_case.dart | uid | Stream<Either<Failure, List<DeckEntity>>> |
+| create_deck_use_case.dart | uid, title, description | Future<Either<Failure, DeckEntity>> |
+| update_deck_use_case.dart | uid, deckId, title, description | Future<Either<Failure, Unit>> |
+| delete_deck_use_case.dart | uid, deckId | Future<Either<Failure, Unit>> |
 
 ---
 
 ## 2. Data Layer
 
-### user_model.dart
+### deck_model.dart
 ```
-class UserModel extends UserEntity {
-  factory UserModel.fromFirebaseUser(User firebaseUser)
-    → uid: firebaseUser.uid
-      email: firebaseUser.email ?? ''
-      displayName: firebaseUser.displayName
+class DeckModel extends DeckEntity {
+  factory DeckModel.fromFirestore(DocumentSnapshot doc)
+    → id: doc.id
+      uid: doc['uid']
+      title: doc['title']
+      description: doc['description'] ?? ''
+      cardCount: doc['cardCount'] ?? 0
+      createdAt: (doc['createdAt'] as Timestamp).toDate()
+      updatedAt: (doc['updatedAt'] as Timestamp).toDate()
+
+  Map<String, dynamic> toJson() → {
+    'uid': uid,
+    'title': title,
+    'description': description,
+    'cardCount': cardCount,
+    'createdAt': FieldValue.serverTimestamp(),  ← 생성 시
+    'updatedAt': FieldValue.serverTimestamp(),  ← 항상
+  }
 }
 ```
-> UserModel은 UserEntity를 상속 또는 포함. Firebase import는 data 레이어에만.
 
 ---
 
-### firebase_auth_data_source.dart
+### firestore_deck_data_source.dart
 ```
-class FirebaseAuthDataSource {
-  FirebaseAuthDataSource(this._firebaseAuth)
-  final FirebaseAuth _firebaseAuth
+class FirestoreDeckDataSource {
+  CollectionReference _decksRef(String uid)
+    → FirebaseFirestore.instance
+        .collection('users')
+        .doc(uid)
+        .collection('decks')
 
-  Future<UserCredential> signInWithEmail(email, password)
-  Future<UserCredential> register(email, password)
-  Future<void> signOut()
-  Stream<User?> authStateChanges()
+  Stream<QuerySnapshot> getDecks(String uid)
+    → _decksRef(uid).orderBy('createdAt', descending: true).snapshots()
+
+  Future<DocumentReference> createDeck(String uid, Map<String, dynamic> data)
+    → _decksRef(uid).add(data)
+
+  Future<void> updateDeck(String uid, String deckId, Map<String, dynamic> data)
+    → _decksRef(uid).doc(deckId).update(data)
+
+  Future<void> deleteDeck(String uid, String deckId)
+    → _decksRef(uid).doc(deckId).delete()
 }
 ```
-> Raw Firebase 호출만 담당. 예외는 그대로 throw (변환은 Impl이 담당).
 
 ---
 
-### auth_repository_impl.dart
+### deck_repository_impl.dart
 ```
-class AuthRepositoryImpl implements AuthRepository {
-  - signInWithEmail: try/catch → FirebaseAuthException → AuthFailure
-  - register: try/catch → FirebaseAuthException → AuthFailure
-  - signOut: try/catch → UnknownFailure
-  - authStateChanges: _dataSource.authStateChanges().map(UserModel.fromFirebaseUser)
+class DeckRepositoryImpl implements DeckRepository {
+  - getDecks: QuerySnapshot stream → List<DeckModel> 변환
+    에러 시 Left(FirestoreFailure)
+  - createDeck: DocumentReference → DeckModel 반환
+  - updateDeck: void → Right(unit)
+  - deleteDeck: void → Right(unit)
+  공통 예외 처리: FirebaseException → FirestoreFailure / 나머지 → UnknownFailure
 }
 ```
-
-**FirebaseAuthException 코드 → Failure 메시지 매핑:**
-| code | 메시지 |
-|------|--------|
-| user-not-found | 존재하지 않는 이메일입니다 |
-| wrong-password | 비밀번호가 틀렸습니다 |
-| email-already-in-use | 이미 사용 중인 이메일입니다 |
-| weak-password | 비밀번호는 6자 이상이어야 합니다 |
-| invalid-email | 올바르지 않은 이메일 형식입니다 |
 
 ---
 
 ## 3. Presentation Layer
 
-### auth_state_provider.dart
-```dart
-// authStateProvider: 인증 상태 스트림 (라우터·UI 공용)
-final authStateProvider = StreamProvider<UserEntity?>((ref) {
-  final useCase = ref.watch(getAuthStateUseCaseProvider);
-  return useCase.execute();
-});
+### deck_providers.dart — 의존성 체인
+```
+firestoreProvider (Provider<FirebaseFirestore>)
+  ↓
+firestoreDeckDataSourceProvider
+  ↓
+deckRepositoryProvider
+  ↓
+getDecksUseCaseProvider
+createDeckUseCaseProvider
+updateDeckUseCaseProvider
+deleteDeckUseCaseProvider
+  ↓
+decksProvider (StreamProvider<List<DeckEntity>>)
+  - authStateProvider에서 uid 읽기
+  - uid == null → Stream.empty()
+  - uid 있음 → GetDecksUseCase.execute(uid)
+  - Either 언래핑: Left → throw, Right → List 방출
 ```
 
-### auth_action_provider.dart
+---
+
+### deck_action_provider.dart
 ```dart
-// authActionProvider: 로그인·회원가입·로그아웃 액션
-// state = AsyncValue<void> — 현재 액션 상태(loading / error / idle)
-class AuthActionNotifier extends AsyncNotifier<void> {
-  Future<void> signInWithEmail(String email, String password)
+class DeckActionNotifier extends AsyncNotifier<void> {
+  Future<void> createDeck(String title, String description)
+    → uid 읽기 (authStateProvider)
     → state = AsyncLoading
     → useCase 호출
-    → Left(Failure) → state = AsyncError(failure.message, ...)
-    → Right → state = AsyncData(null)
+    → fold: Left → AsyncError / Right → AsyncData(null)
 
-  Future<void> register(String email, String password)  // 동일 패턴
+  Future<void> updateDeck(String deckId, String title, String description)
+    // 동일 패턴
 
-  Future<void> signOut()  // 동일 패턴
+  Future<void> deleteDeck(String deckId)
+    // 동일 패턴
 }
 ```
 
 ---
 
-### Provider 의존성 체인
+### deck_list_page.dart
+**구성 요소:**
+- `AppBar`: 'Flashcard' 타이틀 + 우측 로그아웃 IconButton
+- `decksProvider` watch:
+  - loading → `CircularProgressIndicator`
+  - error → 에러 메시지
+  - data(empty) → 빈 상태 위젯 ("덱을 만들어보세요!")
+  - data(list) → `GridView` of `DeckCardWidget`
+- `FloatingActionButton` → `DeckFormWidget` 바텀시트 open (생성 모드)
 
+**그리드 레이아웃:**
+- `crossAxisCount: 2` (모바일), 웹에서는 `crossAxisCount: 3~4`
+- `ResponsiveGridDelegate` 또는 `SliverGridDelegateWithMaxCrossAxisExtent(maxCrossAxisExtent: 240)`
+
+---
+
+### deck_card_widget.dart
 ```
-firebaseAuthProvider (Provider<FirebaseAuth>)
-  ↓
-firebaseAuthDataSourceProvider
-  ↓
-authRepositoryProvider
-  ↓
-loginWithEmailUseCaseProvider
-registerUseCaseProvider
-logoutUseCaseProvider
-getAuthStateUseCaseProvider
-  ↓
-authStateProvider (StreamProvider)
-authActionProvider (AsyncNotifier)
+DeckCardWidget({required DeckEntity deck})
+
+Card 구성:
+  - InkWell (tap → /decks/:deckId, Phase 3에서 연결)
+  - 덱 제목 (굵게)
+  - 카드 수: '{cardCount}장'
+  - PopupMenuButton → 수정 / 삭제
+    - 수정: DeckFormWidget 바텀시트 open (수정 모드)
+    - 삭제: AlertDialog 확인 후 deleteDeck
 ```
 
 ---
 
-### router_notifier.dart
-```dart
-class RouterNotifier extends ChangeNotifier {
-  RouterNotifier(this._ref) {
-    // authStateProvider 변경 시 GoRouter redirect 재실행
-    _ref.listen(authStateProvider, (_, __) => notifyListeners());
-  }
-  final Ref _ref;
-
-  String? redirect(BuildContext context, GoRouterState state) {
-    final authState = _ref.read(authStateProvider);
-    final isAuthenticated = authState.valueOrNull != null;
-    final isLoading = authState.isLoading;
-    final loc = state.matchedLocation;
-
-    if (isLoading) return null;  // 로딩 중엔 리다이렉트 보류
-
-    final isAuthRoute = loc == AppRoutes.login || loc == AppRoutes.register;
-
-    if (!isAuthenticated && !isAuthRoute) return AppRoutes.login;
-    if (isAuthenticated && isAuthRoute) return AppRoutes.home;
-    return null;
-  }
-}
+### deck_form_widget.dart
 ```
+DeckFormWidget({DeckEntity? deck})
+  deck == null → 생성 모드 (타이틀: '새 덱 만들기')
+  deck != null → 수정 모드 (타이틀: '덱 수정')
+
+구성:
+  - TextField: 덱 이름 (필수, 최대 50자)
+  - TextField: 설명 (선택, 최대 200자, multiline)
+  - 저장 버튼 → createDeck / updateDeck 호출
+  - deckActionProvider 에러 시 SnackBar
+
+showDeckForm(context, {DeckEntity? deck}) 헬퍼 함수:
+  showModalBottomSheet(...)로 호출
+```
+
+---
 
 ### app_router.dart 변경
-`appRouter` (전역 변수) → `appRouterProvider` (Provider<GoRouter>) 로 교체.
-```dart
-final appRouterProvider = Provider<GoRouter>((ref) {
-  final notifier = RouterNotifier(ref);
-  return GoRouter(
-    refreshListenable: notifier,
-    redirect: notifier.redirect,
-    routes: [...],  // 기존 라우트 유지, Placeholder → 실제 Page 교체
-  );
-});
-```
-
-`main.dart`의 `FlashcardApp`은 `ConsumerWidget`으로 변경:
-```dart
-routerConfig: ref.watch(appRouterProvider)
-```
-
----
-
-### login_page.dart
-**구성 요소:**
-- 이메일 / 패스워드 텍스트 필드 (`AuthTextField`)
-- 로그인 버튼 → `authActionProvider.notifier.signInWithEmail()`
-- 버튼 상태: 로딩 중 `CircularProgressIndicator`, 에러 시 SnackBar
-- 하단 "회원가입" 링크 → `context.go(AppRoutes.register)`
-
----
-
-### register_page.dart
-**구성 요소:**
-- 이메일 / 패스워드 / 패스워드 확인 텍스트 필드
-- 회원가입 버튼 → `authActionProvider.notifier.register()`
-- 패스워드 불일치 시 UI 단에서 사전 검증 (usecase 호출 전)
-- 하단 "로그인" 링크 → `context.go(AppRoutes.login)`
-
----
-
-### auth_text_field.dart
-```
-AuthTextField({
-  required TextEditingController controller,
-  required String label,
-  bool obscureText = false,
-  String? errorText,
-})
-```
+`HomePlaceholderPage` → `DeckListPage` 교체.
+`/decks/:deckId` 라우트에 `deckId` pathParameters 전달.
 
 ---
 
 ## 구현 체크리스트
 
 ### Domain
-- [ ] user_entity.dart
-- [ ] auth_repository.dart
-- [ ] login_with_email_use_case.dart
-- [ ] register_use_case.dart
-- [ ] logout_use_case.dart
-- [ ] get_auth_state_use_case.dart
+- [ ] deck_entity.dart
+- [ ] deck_repository.dart
+- [ ] get_decks_use_case.dart
+- [ ] create_deck_use_case.dart
+- [ ] update_deck_use_case.dart
+- [ ] delete_deck_use_case.dart
 
 ### Data
-- [ ] user_model.dart
-- [ ] firebase_auth_data_source.dart
-- [ ] auth_repository_impl.dart
+- [ ] deck_model.dart
+- [ ] firestore_deck_data_source.dart
+- [ ] deck_repository_impl.dart
 
 ### Presentation
-- [ ] auth_state_provider.dart + 의존성 Provider 체인
-- [ ] auth_action_provider.dart
-- [ ] router_notifier.dart
-- [ ] app_router.dart (appRouterProvider로 교체)
-- [ ] main.dart (ConsumerWidget으로 변경)
-- [ ] auth_text_field.dart
-- [ ] login_page.dart
-- [ ] register_page.dart
+- [ ] deck_providers.dart (의존성 체인 + decksProvider)
+- [ ] deck_action_provider.dart
+- [ ] deck_card_widget.dart
+- [ ] deck_form_widget.dart
+- [ ] deck_list_page.dart
+- [ ] app_router.dart (DeckListPage 교체)
 
 ### 검증
 - [ ] flutter analyze 에러 0개
-- [ ] flutter run -d chrome 실행 후 /login 진입 확인
-- [ ] 회원가입 → 자동 로그인 → / 리다이렉트 확인
-- [ ] 로그아웃 → /login 리다이렉트 확인
-- [ ] 잘못된 비밀번호 → SnackBar 에러 표시 확인
-
----
-
-## 추가: Google 로그인
-- `signInWithGoogle()` → `FirebaseAuth.signInWithPopup(GoogleAuthProvider())` (web)
-- 추가 패키지 없음, firebase_auth만 사용
-- Domain: `LoginWithGoogleUseCase` 추가
-- Data: `FirebaseAuthDataSource.signInWithGoogle()` 추가
-- UI: LoginPage에 Google 로그인 버튼 추가 - 구현해줘!
+- [ ] 덱 생성 → Firestore 저장 + 목록 즉시 반영 확인
+- [ ] 덱 수정 → 제목/설명 업데이트 확인
+- [ ] 덱 삭제 → AlertDialog 확인 후 제거 확인
+- [ ] 로그아웃 버튼 → /login 리다이렉트 확인

@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import '../../features/auth/presentation/pages/login_page.dart';
 import '../../features/auth/presentation/pages/register_page.dart';
+import '../../features/deck/presentation/pages/deck_list_page.dart';
 import 'app_routes.dart';
 import 'placeholder_pages.dart';
 import 'router_notifier.dart';
@@ -23,7 +24,7 @@ final appRouterProvider = Provider<GoRouter>((ref) {
       ),
       GoRoute(
         path: AppRoutes.home,
-        builder: (context, state) => const HomePlaceholderPage(),
+        builder: (context, state) => const DeckListPage(),
       ),
       GoRoute(
         path: AppRoutes.deckDetail,
