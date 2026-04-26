@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "280767173280",
+    "project_id": "flashcard26",
+    "storage_bucket": "flashcard26.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:280767173280:android:b45166224025ad2908afc5",
+        "android_client_info": {
+          "package_name": "com.jjungoori.flashcard26"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDeBv3RaF_thw9ttPn-mUxfJGannk9E4Zw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
